@@ -17,7 +17,11 @@ import {
   Building2,
   Scale,
   MessageSquare,
+  Users,
+  Bell,
 } from 'lucide-react';
+import axios from 'axios';
+import { io } from 'socket.io-client';
 import { SearchBar } from './SearchBar';
 import { useWishlist } from '../../context/WishlistContext';
 import { useCompare } from '../../context/CompareContext';
@@ -32,6 +36,14 @@ export const Navbar = ({ forceCompact = false }) => {
   const { searchOpen, setSearchOpen } = useSearch();
   const { showToast } = useToast();
   const [userMenuOpen, setUserMenuOpen] = useState(false);
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [notifications, setNotifications] = useState(() => {
+    try {
+      return JSON.parse(localStorage.getItem('stayfinder_notifications') || '[]');
+    } catch {
+      return [];
+    }
+  });
   const [langModalOpen, setLangModalOpen] = useState(false);
   const [selectedCurrency, setSelectedCurrency] = useState('USD ($)');
   const [selectedLanguage, setSelectedLanguage] = useState('English (US)');
@@ -42,6 +54,47 @@ export const Navbar = ({ forceCompact = false }) => {
 
   const isHomePage = location.pathname === '/';
   const showFullSearch = isHomePage && searchOpen && !forceCompact;
+
+  useEffect(() => {
+    const loadNotifs = async () => {
+      try {
+        const token = localStorage.getItem('abodeX_token');
+        const headers = token ? { Authorization: `Bearer ${token}` } : {};
+        const res = await axios.get('http://localhost:5000/api/notifications', { headers });
+        if (Array.isArray(res.data) && res.data.length > 0) {
+          setNotifications(res.data);
+        }
+      } catch {
+        try {
+          setNotifications(JSON.parse(localStorage.getItem('stayfinder_notifications') || '[]'));
+        } catch {}
+      }
+    };
+    loadNotifs();
+    window.addEventListener('stayfinder_notifications_updated', loadNotifs);
+
+    let socket;
+    try {
+      socket = io('http://localhost:5000', { transports: ['websocket', 'polling'], reconnectionAttempts: 2 });
+      socket.on('price_drop_alert', (notif) => {
+        setNotifications((prev) => [notif, ...prev].slice(0, 20));
+        showToast(notif.title || 'Price drop alert!', 'success');
+      });
+      socket.on('waitlist_hold_offered', ({ notification }) => {
+        if (notification) {
+          setNotifications((prev) => [notification, ...prev].slice(0, 20));
+          showToast(notification.title || '2-Hour Priority Waitlist Hold!', 'success');
+        }
+      });
+    } catch {}
+
+    return () => {
+      window.removeEventListener('stayfinder_notifications_updated', loadNotifs);
+      if (socket) socket.disconnect();
+    };
+  }, []);
+
+  const unreadNotifCount = notifications.filter((n) => !n.read).length;
 
   useEffect(() => {
     const handleClickOutside = (e) => {
@@ -104,12 +157,70 @@ export const Navbar = ({ forceCompact = false }) => {
             </Link>
 
             <Link
+              to="/trips/group"
+              className="hidden md:flex items-center gap-1.5 text-xs md:text-sm font-semibold text-dark hover:bg-gray-100 py-2 px-3 rounded-full transition"
+            >
+              <Users className="w-4 h-4 text-airbnb" />
+              <span>Group Trips</span>
+            </Link>
+
+            <Link
               to="/messages"
               className="hidden sm:flex items-center gap-1.5 text-xs md:text-sm font-semibold text-dark hover:bg-gray-100 py-2 px-3 rounded-full transition"
             >
               <MessageSquare className="w-4 h-4 text-airbnb" />
               <span>Messages</span>
             </Link>
+
+            {/* Alerts & Waitlist Notification Bell */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setNotifOpen((prev) => !prev)}
+                className="relative p-2.5 text-dark hover:bg-gray-100 rounded-full transition flex items-center justify-center cursor-pointer"
+                aria-label="Alerts & Waitlist Notifications"
+              >
+                <Bell className="w-4 h-4 text-dark" />
+                {unreadNotifCount > 0 && (
+                  <span className="absolute top-1 right-1 bg-airbnb text-white text-[9px] w-4 h-4 rounded-full flex items-center justify-center font-bold">
+                    {unreadNotifCount}
+                  </span>
+                )}
+              </button>
+              {notifOpen && (
+                <div className="absolute right-0 mt-2 w-80 bg-white rounded-2xl shadow-modal border border-borderLight p-3 z-50 space-y-2 text-xs">
+                  <div className="flex items-center justify-between border-b border-gray-100 pb-2">
+                    <span className="font-extrabold text-dark">Alerts & 2-Hr Waitlist Holds</span>
+                    <button
+                      type="button"
+                      onClick={() => setNotifOpen(false)}
+                      className="text-secondary hover:text-dark cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                  {notifications.length === 0 ? (
+                    <p className="text-secondary py-4 text-center">
+                      No alerts yet. Subscribe to price drops or join a waitlist on any listing!
+                    </p>
+                  ) : (
+                    <div className="max-h-64 overflow-y-auto space-y-2">
+                      {notifications.map((n) => (
+                        <Link
+                          key={n.id}
+                          to={n.link || '/'}
+                          onClick={() => setNotifOpen(false)}
+                          className="block p-2.5 rounded-xl bg-gray-50 hover:bg-gray-100 border border-gray-100 transition"
+                        >
+                          <div className="font-bold text-dark">{n.title}</div>
+                          <div className="text-[11px] text-secondary mt-0.5">{n.message}</div>
+                        </Link>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
 
             <button
               onClick={() => navigate('/host')}

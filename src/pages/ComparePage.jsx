@@ -21,6 +21,9 @@ import { useCompare } from '../context/CompareContext';
 import { useSearch } from '../context/SearchContext';
 import {
   calculateSuitabilityScore,
+  rankPropertiesTOPSIS,
+  computeParetoFrontier,
+  attachCounterfactuals,
   geocodeDestination,
   DEFAULT_COMPARISON_WEIGHTS,
 } from '../utils/stayfinderAlgorithms';
@@ -47,6 +50,8 @@ export const ComparePage = () => {
   } = useSearch();
 
   const [selectedAddId, setSelectedAddId] = useState('');
+  const [rankingMethod, setRankingMethod] = useState('wsm'); // 'wsm' | 'topsis'
+  const [skylineOnly, setSkylineOnly] = useState(false);
 
   // If user opens /compare directly with fewer than 2 items, show top 3 properties by default so they can immediately test S(p)
   const activeProperties = useMemo(() => {
@@ -61,33 +66,40 @@ export const ComparePage = () => {
     [destination, allProperties]
   );
 
-  // 4.1.2 Calculate S(p) = Σ(w_i * n_i(p)) and sort descending
-  const rankedComparison = useMemo(() => {
+  // Calculate WSM or TOPSIS + Pareto Skyline + Counterfactual "Why Not #1?"
+  const allRankedComparison = useMemo(() => {
     if (activeProperties.length === 0) return [];
     const bookingsByProperty = {};
     for (const p of activeProperties) {
       bookingsByProperty[p.id] = p.bookedDates || [];
     }
 
-    return activeProperties
-      .map((prop) => {
-        const suitability = calculateSuitabilityScore(prop, {
-          allProperties: activeProperties,
-          weights,
-          targetCoords,
-          requestedGuests: totalGuests || 2,
-          selectedAmenities,
-          checkIn,
-          checkOut,
-          bookingsByProperty,
-          maxBudget: priceRange?.[1] || 1000,
-        });
-        return {
+    const ctx = {
+      allProperties: activeProperties,
+      weights,
+      targetCoords,
+      requestedGuests: totalGuests || 2,
+      selectedAmenities,
+      checkIn,
+      checkOut,
+      bookingsByProperty,
+      maxBudget: priceRange?.[1] || 1000,
+    };
+
+    let scored;
+    if (rankingMethod === 'topsis') {
+      scored = rankPropertiesTOPSIS(activeProperties, ctx);
+    } else {
+      const base = activeProperties
+        .map((prop) => ({
           ...prop,
-          suitability,
-        };
-      })
-      .sort((a, b) => b.suitability.score - a.suitability.score);
+          suitability: calculateSuitabilityScore(prop, ctx),
+        }))
+        .sort((a, b) => b.suitability.score - a.suitability.score);
+      scored = computeParetoFrontier(base);
+    }
+
+    return attachCounterfactuals(scored, ctx);
   }, [
     activeProperties,
     weights,
@@ -97,7 +109,18 @@ export const ComparePage = () => {
     checkIn,
     checkOut,
     priceRange,
+    rankingMethod,
   ]);
+
+  const dominatedCount = useMemo(
+    () => allRankedComparison.filter((p) => !p.suitability?.isParetoOptimal).length,
+    [allRankedComparison]
+  );
+
+  const rankedComparison = useMemo(
+    () => (skylineOnly ? allRankedComparison.filter((p) => p.suitability?.isParetoOptimal) : allRankedComparison),
+    [allRankedComparison, skylineOnly]
+  );
 
   const applyPreset = (preset) => {
     const presets = {
@@ -158,8 +181,44 @@ export const ComparePage = () => {
             </p>
           </div>
 
-          {/* Add Property Selector */}
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {/* Add Property Selector + MCDM Method & Skyline Controls */}
+          <div className="flex flex-col items-start lg:items-end gap-3 shrink-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex rounded-xl border border-borderLight bg-gray-50 p-1">
+                <button
+                  type="button"
+                  onClick={() => setRankingMethod('wsm')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                    rankingMethod === 'wsm' ? 'bg-dark text-white shadow-xs' : 'text-secondary hover:text-dark'
+                  }`}
+                >
+                  WSM
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRankingMethod('topsis')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                    rankingMethod === 'topsis' ? 'bg-airbnb text-white shadow-xs' : 'text-secondary hover:text-dark'
+                  }`}
+                >
+                  TOPSIS (Ideal)
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setSkylineOnly((prev) => !prev)}
+                className={`px-3 py-2 rounded-xl border text-xs font-bold transition cursor-pointer ${
+                  skylineOnly
+                    ? 'bg-emerald-600 text-white border-emerald-600'
+                    : 'bg-white text-dark border-borderLight hover:border-dark'
+                }`}
+              >
+                {skylineOnly ? 'Skyline Only: ON' : `Skyline Filter (${dominatedCount} dominated)`}
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
             <select
               value={selectedAddId}
               onChange={(e) => setSelectedAddId(e.target.value)}
@@ -181,6 +240,7 @@ export const ComparePage = () => {
               <Plus className="w-3.5 h-3.5" />
               <span>Add</span>
             </button>
+            </div>
           </div>
         </div>
 
@@ -299,10 +359,25 @@ export const ComparePage = () => {
                       {isWinner && <Trophy className="w-3.5 h-3.5" />}
                       <span>{isWinner ? '#1 Best Match' : `Rank #${index + 1}`}</span>
                     </div>
+                    <div
+                      className={`absolute bottom-3 left-3 px-2.5 py-0.5 rounded-full text-[10px] font-extrabold shadow-sm ${
+                        s.isParetoOptimal
+                          ? 'bg-emerald-600/95 text-white'
+                          : 'bg-amber-500/95 text-white'
+                      }`}
+                    >
+                      {s.isParetoOptimal ? 'Pareto-Optimal (Skyline)' : 'Pareto-Dominated'}
+                    </div>
                   </div>
 
                   {/* Property Header & Overall Score S(p) */}
                   <div className="p-5 space-y-4">
+                    {s.whyNotFirst && (
+                      <div className="px-3 py-2 rounded-xl bg-gray-50 border border-gray-200 text-[11px] font-semibold text-dark flex items-center gap-1.5">
+                        <Sparkles className="w-3.5 h-3.5 text-airbnb shrink-0" />
+                        <span>{s.whyNotFirst}</span>
+                      </div>
+                    )}
                     <div>
                       <div className="flex items-center justify-between text-xs text-secondary">
                         <span className="flex items-center gap-1 font-semibold text-dark">

@@ -195,9 +195,21 @@ export const DEFAULT_COMPARISON_WEIGHTS = {
   availability: 10,
 };
 
+export function computePriceBounds(allProperties = [], maxBudget = 1000) {
+  let minPrice = 100;
+  let maxPrice = Math.max(maxBudget || 1000, 950);
+  for (let i = 0; i < allProperties.length; i++) {
+    const p = allProperties[i]?.price || 0;
+    if (p < minPrice) minPrice = p;
+    if (p > maxPrice) maxPrice = p;
+  }
+  return { minPrice, maxPrice, priceSpread: Math.max(1, maxPrice - minPrice) };
+}
+
 export function calculateSuitabilityScore(property, context = {}) {
   const {
     allProperties = [property],
+    priceBounds = null,
     weights = DEFAULT_COMPARISON_WEIGHTS,
     targetCoords = null,
     requestedGuests = 2,
@@ -208,10 +220,7 @@ export function calculateSuitabilityScore(property, context = {}) {
     maxBudget = 1000,
   } = context;
 
-  const prices = allProperties.map((p) => p.price || 0);
-  const minPrice = Math.min(...prices, 100);
-  const maxPrice = Math.max(...prices, maxBudget, 950);
-  const priceSpread = Math.max(1, maxPrice - minPrice);
+  const { minPrice, priceSpread } = priceBounds || computePriceBounds(allProperties, maxBudget);
   const nPrice = Math.max(0, Math.min(1, 1 - (property.price - minPrice) / priceSpread));
 
   const rawRating = property.rating || 4.5;
@@ -317,16 +326,259 @@ export function calculateSuitabilityScore(property, context = {}) {
 }
 
 export function rankProperties(properties, context = {}) {
-  return properties
-    .map((prop) => {
-      const evaluation = calculateSuitabilityScore(prop, {
-        ...context,
-        allProperties: properties,
-      });
+  const priceBounds = context.priceBounds || computePriceBounds(properties, context.maxBudget || 1000);
+  const evaluated = properties.map((prop) => {
+    const evaluation = calculateSuitabilityScore(prop, {
+      ...context,
+      allProperties: properties,
+      priceBounds,
+    });
+    return {
+      ...prop,
+      suitability: evaluation,
+    };
+  });
+  return evaluated.sort((a, b) => b.suitability.score - a.suitability.score);
+}
+
+// ============================================================================
+// Pareto-Optimal (Skyline) Frontier Detection
+// ============================================================================
+const CRITERIA_KEYS = ['price', 'rating', 'distance', 'amenities', 'capacity', 'availability'];
+
+export function computeParetoFrontier(scoredProperties) {
+  return scoredProperties.map((cand, i) => {
+    const cA = cand.suitability?.normalizedCriteria;
+    const dominatedBy = [];
+    if (cA) {
+      for (let j = 0; j < scoredProperties.length; j++) {
+        if (i === j) continue;
+        const other = scoredProperties[j];
+        const cB = other.suitability?.normalizedCriteria;
+        if (!cB) continue;
+        let allAtLeastAsGood = true;
+        let strictlyBetter = false;
+        for (const k of CRITERIA_KEYS) {
+          if (cB[k] < cA[k] - 1e-9) {
+            allAtLeastAsGood = false;
+            break;
+          }
+          if (cB[k] > cA[k] + 1e-9) {
+            strictlyBetter = true;
+          }
+        }
+        if (allAtLeastAsGood && strictlyBetter) {
+          dominatedBy.push(other.id);
+        }
+      }
+    }
+    return {
+      ...cand,
+      suitability: {
+        ...cand.suitability,
+        isParetoOptimal: dominatedBy.length === 0,
+        dominatedBy,
+      },
+    };
+  });
+}
+
+// ============================================================================
+// TOPSIS (Technique for Order of Preference by Similarity to Ideal Solution)
+// ============================================================================
+export function rankPropertiesTOPSIS(properties, context = {}) {
+  if (!properties.length) return [];
+  const priceBounds = context.priceBounds || computePriceBounds(properties, context.maxBudget || 1000);
+  const base = properties.map((prop) => ({
+    ...prop,
+    suitability: calculateSuitabilityScore(prop, {
+      ...context,
+      allProperties: properties,
+      priceBounds,
+    }),
+  }));
+
+  // Vector normalization denominator per criterion
+  const denom = {};
+  for (const k of CRITERIA_KEYS) {
+    let sumSq = 0;
+    for (const item of base) {
+      const v = item.suitability.normalizedCriteria[k] || 0;
+      sumSq += v * v;
+    }
+    denom[k] = Math.sqrt(sumSq) || 1;
+  }
+
+  const w = base[0].suitability.weights;
+  const weighted = base.map((item) => {
+    const vec = {};
+    for (const k of CRITERIA_KEYS) {
+      vec[k] = (item.suitability.normalizedCriteria[k] / denom[k]) * w[k];
+    }
+    return vec;
+  });
+
+  // All normalized criteria are benefit criteria (higher is better)
+  const idealBest = {};
+  const idealWorst = {};
+  for (const k of CRITERIA_KEYS) {
+    idealBest[k] = Math.max(...weighted.map((v) => v[k]));
+    idealWorst[k] = Math.min(...weighted.map((v) => v[k]));
+  }
+
+  const scored = base.map((item, idx) => {
+    let dPlus = 0;
+    let dMinus = 0;
+    for (const k of CRITERIA_KEYS) {
+      const diffP = weighted[idx][k] - idealBest[k];
+      const diffM = weighted[idx][k] - idealWorst[k];
+      dPlus += diffP * diffP;
+      dMinus += diffM * diffM;
+    }
+    dPlus = Math.sqrt(dPlus);
+    dMinus = Math.sqrt(dMinus);
+    const closeness = dPlus + dMinus > 0 ? dMinus / (dPlus + dMinus) : 0.5;
+    return {
+      ...item,
+      suitability: {
+        ...item.suitability,
+        wsmScore: item.suitability.score,
+        topsisScore: Number(closeness.toFixed(3)),
+        distanceToIdeal: Number(dPlus.toFixed(4)),
+        distanceToAntiIdeal: Number(dMinus.toFixed(4)),
+        score: Number(closeness.toFixed(3)),
+        scorePercent: Math.round(closeness * 100),
+        method: 'TOPSIS',
+      },
+    };
+  });
+
+  scored.sort((a, b) => b.suitability.score - a.suitability.score);
+  return computeParetoFrontier(scored);
+}
+
+// Counterfactual "Why Not #1?" explanation for WSM rankings
+export function attachCounterfactuals(rankedProperties, context = {}) {
+  if (rankedProperties.length < 2) return rankedProperties;
+  const leader = rankedProperties[0];
+  const { priceSpread } = computePriceBounds(rankedProperties, context.maxBudget || 1000);
+  const wPrice = leader.suitability?.weights?.price || 0.25;
+
+  return rankedProperties.map((item, idx) => {
+    if (idx === 0) {
       return {
-        ...prop,
-        suitability: evaluation,
+        ...item,
+        suitability: {
+          ...item.suitability,
+          whyNotFirst: 'Top-ranked match for your current weights',
+        },
       };
-    })
-    .sort((a, b) => b.suitability.score - a.suitability.score);
+    }
+    const gap = Math.max(0, (leader.suitability.wsmScore ?? leader.suitability.score) - (item.suitability.wsmScore ?? item.suitability.score));
+    const neededPriceDrop = wPrice > 0.01 ? Math.ceil((gap / wPrice) * priceSpread) : null;
+    let reason = `Trails #1 by ${Math.round(gap * 100)} pts`;
+    if (item.suitability.dominatedBy?.length > 0) {
+      reason = `Strictly dominated by #1-tier listing(s) on all criteria`;
+    } else if (neededPriceDrop && neededPriceDrop > 0 && neededPriceDrop < item.price * 0.6) {
+      reason = `Would overtake #1 if price dropped by ~$${neededPriceDrop}/night`;
+    } else if ((item.suitability.normalizedCriteria?.distance ?? 1) < (leader.suitability.normalizedCriteria?.distance ?? 0) - 0.15) {
+      reason = `Further from target location than #1`;
+    } else if ((item.suitability.normalizedCriteria?.rating ?? 1) < (leader.suitability.normalizedCriteria?.rating ?? 0) - 0.1) {
+      reason = `Lower review-weighted rating than #1`;
+    }
+    return {
+      ...item,
+      suitability: {
+        ...item.suitability,
+        whyNotFirst: reason,
+        neededPriceDrop,
+      },
+    };
+  });
+}
+
+// ============================================================================
+// Split-Stay Itinerary Builder (2-Property Partition on [checkIn, checkOut))
+// ============================================================================
+function addDaysStr(dateStr, days) {
+  const d = new Date(`${dateStr}T00:00:00.000Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().split('T')[0];
+}
+
+export function findSplitStayItineraries(properties, options = {}) {
+  const {
+    checkIn,
+    checkOut,
+    requestedGuests = 2,
+    bookingsByProperty = {},
+    maxTransferKm = 2500,
+    minLegNights = 1,
+    maxResults = 6,
+  } = options;
+
+  const val = validateBookingDates(checkIn, checkOut);
+  if (!val.valid || val.nights < minLegNights * 2) return [];
+
+  const capEligible = properties.filter((p) => (p.guests || 2) >= requestedGuests);
+  const itineraries = [];
+
+  for (let split = minLegNights; split <= val.nights - minLegNights; split++) {
+    const midDate = addDaysStr(val.checkIn, split);
+    const leg1Nights = split;
+    const leg2Nights = val.nights - split;
+
+    const firstAvail = [];
+    const secondAvail = [];
+
+    for (const p of capEligible) {
+      const allBookings = [...(p.bookedDates || []), ...(bookingsByProperty[p.id] || [])];
+      if (!checkDateRangeOverlap(val.checkIn, midDate, allBookings).hasConflict) {
+        firstAvail.push(p);
+      }
+      if (!checkDateRangeOverlap(midDate, val.checkOut, allBookings).hasConflict) {
+        secondAvail.push(p);
+      }
+    }
+
+    for (const a of firstAvail) {
+      for (const b of secondAvail) {
+        if (a.id === b.id) continue;
+        const transferKm = calculateHaversineDistanceKm(a.coordinates, b.coordinates) ?? 0;
+        if (transferKm > maxTransferKm) continue;
+        const totalCost =
+          a.price * leg1Nights +
+          b.price * leg2Nights +
+          (a.cleaningFee || 0) +
+          (b.cleaningFee || 0);
+        const avgRating = ((a.rating || 4.8) * leg1Nights + (b.rating || 4.8) * leg2Nights) / val.nights;
+        const distScore = 1 / (1 + transferKm / 100);
+        const compositeScore = Number((distScore * 0.45 + (avgRating / 5.0) * 0.35 + Math.max(0, 1 - totalCost / (val.nights * 900)) * 0.2).toFixed(3));
+        itineraries.push({
+          id: `split-${a.id}-${b.id}-${midDate}`,
+          splitDate: midDate,
+          totalNights: val.nights,
+          transferKm,
+          totalCost: Math.round(totalCost),
+          avgRating: Number(avgRating.toFixed(2)),
+          score: compositeScore,
+          scorePercent: Math.round(compositeScore * 100),
+          leg1: { property: a, checkIn: val.checkIn, checkOut: midDate, nights: leg1Nights },
+          leg2: { property: b, checkIn: midDate, checkOut: val.checkOut, nights: leg2Nights },
+        });
+      }
+    }
+  }
+
+  // Deduplicate keeping best split date per (A, B) pair
+  const bestByPair = new Map();
+  for (const it of itineraries) {
+    const key = `${it.leg1.property.id}::${it.leg2.property.id}`;
+    const prev = bestByPair.get(key);
+    if (!prev || it.score > prev.score) bestByPair.set(key, it);
+  }
+
+  return Array.from(bestByPair.values())
+    .sort((a, b) => b.score - a.score)
+    .slice(0, maxResults);
 }

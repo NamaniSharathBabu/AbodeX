@@ -12,6 +12,8 @@ import {
   AlertTriangle,
   Calendar,
   Sparkles,
+  Bell,
+  Clock,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { useSearch } from '../../context/SearchContext';
@@ -35,6 +37,69 @@ export const BookingCard = ({ property }) => {
   const [confirmationCode, setConfirmationCode] = useState('');
   const [serverAvailability, setServerAvailability] = useState(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [priceAlertActive, setPriceAlertActive] = useState(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('stayfinder_price_alerts') || '[]');
+      return saved.includes(property.id);
+    } catch {
+      return false;
+    }
+  });
+  const [waitlistJoined, setWaitlistJoined] = useState(false);
+
+  const handleTogglePriceAlert = async () => {
+    const next = !priceAlertActive;
+    setPriceAlertActive(next);
+    try {
+      const saved = JSON.parse(localStorage.getItem('stayfinder_price_alerts') || '[]');
+      const updated = next ? [...new Set([...saved, property.id])] : saved.filter((x) => x !== property.id);
+      localStorage.setItem('stayfinder_price_alerts', JSON.stringify(updated));
+    } catch {}
+    try {
+      const headers = token ? { Authorization: `Bearer ${token}` } : {};
+      if (next) {
+        await axios.post('/api/alerts/price', { propertyId: property.id }, { headers });
+      } else {
+        await axios.delete(`/api/alerts/price/${property.id}`, { headers });
+      }
+    } catch {
+      // Local alert preference saved
+    }
+    showToast(
+      next
+        ? `Price-drop alert enabled for ${property.city}! We’ll notify you if the rate drops.`
+        : 'Price-drop alert removed.',
+      next ? 'success' : 'info'
+    );
+  };
+
+  const handleJoinWaitlist = async () => {
+    try {
+      const headers = token ? { Authorization: `Bearer ${token}` } : {};
+      await axios.post(
+        '/api/waitlist',
+        { propertyId: property.id, checkIn: checkInDate, checkOut: checkOutDate, guests: totalGuests },
+        { headers }
+      );
+    } catch {
+      // Local waitlist fallback
+    }
+    try {
+      const existing = JSON.parse(localStorage.getItem('stayfinder_notifications') || '[]');
+      existing.unshift({
+        id: `wl-${Date.now()}`,
+        type: 'WAITLIST_HOLD',
+        title: `Waitlist Joined: ${property.city}`,
+        message: `Priority 2-hr hold queued for ${checkInDate} → ${checkOutDate} if a cancellation occurs.`,
+        link: `/rooms/${property.id}`,
+        read: false,
+      });
+      localStorage.setItem('stayfinder_notifications', JSON.stringify(existing.slice(0, 20)));
+      window.dispatchEvent(new Event('stayfinder_notifications_updated'));
+    } catch {}
+    setWaitlistJoined(true);
+    showToast('Joined FIFO Priority Waitlist! You will get a 2-hour hold if these dates cancel.', 'success');
+  };
 
   // Sync with global search dates if user selected them
   useEffect(() => {
@@ -366,14 +431,25 @@ export const BookingCard = ({ property }) => {
               <span>Date Conflict / Unavailable</span>
             </div>
             <p className="text-red-600 leading-relaxed text-[11px]">{conflictMessage}</p>
-            <button
-              type="button"
-              onClick={pickNextAvailableDates}
-              className="inline-flex items-center gap-1.5 text-[11px] font-bold text-dark bg-white hover:bg-gray-100 border border-red-200 px-3 py-1.5 rounded-xl transition"
-            >
-              <Sparkles className="w-3.5 h-3.5 text-airbnb" />
-              <span>Auto-pick next available dates</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={pickNextAvailableDates}
+                className="inline-flex items-center gap-1.5 text-[11px] font-bold text-dark bg-white hover:bg-gray-100 border border-red-200 px-3 py-1.5 rounded-xl transition cursor-pointer"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-airbnb" />
+                <span>Auto-pick next available</span>
+              </button>
+              <button
+                type="button"
+                disabled={waitlistJoined}
+                onClick={handleJoinWaitlist}
+                className="inline-flex items-center gap-1.5 text-[11px] font-bold text-white bg-dark hover:bg-black px-3 py-1.5 rounded-xl transition disabled:opacity-60 cursor-pointer"
+              >
+                <Clock className="w-3.5 h-3.5 text-amber-400" />
+                <span>{waitlistJoined ? 'On Priority Waitlist' : 'Join 2-hr Waitlist'}</span>
+              </button>
+            </div>
           </div>
         ) : (
           <div className="rounded-2xl bg-emerald-50/80 border border-emerald-200 px-3.5 py-2.5 flex items-center justify-between text-xs">
@@ -383,6 +459,19 @@ export const BookingCard = ({ property }) => {
                 Dates available · {nights} {nights === 1 ? 'night' : 'nights'}
               </span>
             </div>
+            <button
+              type="button"
+              onClick={handleTogglePriceAlert}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                priceAlertActive
+                  ? 'bg-airbnb text-white'
+                  : 'bg-white border border-emerald-200 text-dark hover:border-airbnb'
+              }`}
+              title="Subscribe to price-drop alerts"
+            >
+              <Bell className="w-3 h-3" />
+              <span>{priceAlertActive ? 'Watching' : 'Price Alert'}</span>
+            </button>
             <span className="text-[10px] font-mono bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-md font-bold">
               [a, b) Verified
             </span>

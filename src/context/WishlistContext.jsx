@@ -55,8 +55,7 @@ export const WishlistProvider = ({ children }) => {
         setWishlist(res.data.wishlistIds);
       }
     } catch (e) {
-      console.error('Failed to toggle wishlist in PostgreSQL:', e);
-      fetchWishlistFromDb();
+      console.warn('PostgreSQL unavailable, keeping local wishlist change:', e.message);
     }
   };
 

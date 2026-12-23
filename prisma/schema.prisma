@@ -46,6 +46,13 @@ model User {
   receivedMessages Message[]      @relation("ReceivedMessages")
   wishlistItems    WishlistItem[]
   supportIssues    SupportIssue[]
+  tripBoardsOwned  TripBoard[]       @relation("TripBoardOwner")
+  tripMemberships  TripBoardMember[]
+  tripVotes        TripVote[]
+  tripComments     TripComment[]
+  priceAlerts      PriceAlert[]
+  waitlistEntries  WaitlistEntry[]
+  notifications    Notification[]
 }
 
 model Property {
@@ -88,6 +95,10 @@ model Property {
   availabilities  Availability[]
   wishlistItems   WishlistItem[]
   messages        Message[]
+  pricingRule     PricingRule?
+  tripBoardItems  TripBoardItem[]
+  priceAlerts     PriceAlert[]
+  waitlistEntries WaitlistEntry[]
 }
 
 model Booking {
@@ -190,4 +201,155 @@ model SupportIssue {
   // Relationships
   userId          String
   user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+// ============================================================================
+// Dynamic & Smart Pricing Engine (Host-Side)
+// ============================================================================
+model PricingRule {
+  id                  String   @id @default(uuid())
+  basePrice           Float
+  minPrice            Float
+  maxPrice            Float
+  weekendMultiplier   Float    @default(1.18)
+  seasonalMultiplier  Float    @default(1.0)
+  leadTimeSensitivity Float    @default(0.15)
+  autoApply           Boolean  @default(false)
+  updatedAt           DateTime @updatedAt
+
+  propertyId String   @unique
+  property   Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+}
+
+// ============================================================================
+// Collaborative Group Trip Boards, Voting & Consensus Preferences
+// ============================================================================
+model TripBoard {
+  id              String   @id @default(uuid())
+  title           String
+  destination     String   @default("")
+  checkIn         String   @default("")
+  checkOut        String   @default("")
+  inviteCode      String   @unique
+  aggregationMode String   @default("nash") // utilitarian | least_misery | nash
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  ownerId  String
+  owner    User              @relation("TripBoardOwner", fields: [ownerId], references: [id], onDelete: Cascade)
+  members  TripBoardMember[]
+  items    TripBoardItem[]
+}
+
+model TripBoardMember {
+  id        String   @id @default(uuid())
+  displayName String?
+  budget    Float    @default(500)
+  weights   Json     // { price, rating, distance, amenities, capacity, availability }
+  nights    Int      @default(4)
+  joinedAt  DateTime @default(now())
+
+  boardId String
+  board   TripBoard @relation(fields: [boardId], references: [id], onDelete: Cascade)
+  userId  String
+  user    User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([boardId, userId])
+}
+
+model TripBoardItem {
+  id        String   @id @default(uuid())
+  addedAt   DateTime @default(now())
+
+  boardId    String
+  board      TripBoard     @relation(fields: [boardId], references: [id], onDelete: Cascade)
+  propertyId String
+  property   Property      @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  votes      TripVote[]
+  comments   TripComment[]
+
+  @@unique([boardId, propertyId])
+}
+
+model TripVote {
+  id        String   @id @default(uuid())
+  value     Int      // +1 upvote, -1 downvote
+  updatedAt DateTime @updatedAt
+
+  itemId String
+  item   TripBoardItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  userId String
+  user   User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([itemId, userId])
+}
+
+model TripComment {
+  id        String   @id @default(uuid())
+  content   String
+  pinned    Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  itemId String
+  item   TripBoardItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  userId String
+  user   User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+// ============================================================================
+// Price-Drop Alerts, Smart Cancellation Waitlist & Notifications
+// ============================================================================
+model PriceAlert {
+  id          String   @id @default(uuid())
+  targetPrice Float?
+  lastPrice   Float
+  active      Boolean  @default(true)
+  createdAt   DateTime @default(now())
+
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  propertyId String
+  property   Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, propertyId])
+}
+
+enum WaitlistStatus {
+  WAITING
+  HOLD_OFFERED
+  BOOKED
+  EXPIRED
+  CANCELLED
+}
+
+model WaitlistEntry {
+  id            String         @id @default(uuid())
+  checkIn       DateTime
+  checkOut      DateTime
+  guests        Int            @default(2)
+  status        WaitlistStatus @default(WAITING)
+  holdExpiresAt DateTime?
+  createdAt     DateTime       @default(now())
+
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  propertyId String
+  property   Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+
+  @@index([propertyId, status, createdAt])
+}
+
+model Notification {
+  id        String   @id @default(uuid())
+  type      String   // PRICE_DROP | WAITLIST_HOLD | TRIP_BOARD | BOOKING
+  title     String
+  message   String
+  link      String?
+  read      Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, read, createdAt])
 }
