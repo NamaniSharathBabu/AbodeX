@@ -13,8 +13,22 @@ import {
   checkDateRangeOverlap,
   calculateSuitabilityScore,
   rankProperties,
+  rankPropertiesTOPSIS,
+  computeParetoFrontier,
+  attachCounterfactuals,
+  findSplitStayItineraries,
   DEFAULT_COMPARISON_WEIGHTS,
 } from '../src/utils/stayfinderAlgorithms.js';
+import {
+  calculateSmartPrice,
+  simulatePriceRevenue,
+  generateRevenueCurve,
+  computeCompetitorAverage,
+} from '../src/utils/pricingEngine.js';
+import {
+  computeGroupConsensus,
+  calculateExpenseSplit,
+} from '../src/utils/groupConsensus.js';
 
 const prisma = new PrismaClient();
 const app = express();
@@ -30,6 +44,33 @@ const io = new SocketIOServer(server, {
 
 app.use(cors());
 app.use(express.json());
+
+// Lightweight sliding-window rate limiter for auth, booking, messaging, and trip-board endpoints
+function createRateLimiter({ windowMs = 60_000, max = 60 } = {}) {
+  const hits = new Map();
+  return (req, res, next) => {
+    const key = `${req.ip || req.socket?.remoteAddress || 'local'}:${req.baseUrl || req.path}`;
+    const now = Date.now();
+    const record = hits.get(key) || { count: 0, resetAt: now + windowMs };
+    if (now > record.resetAt) {
+      record.count = 0;
+      record.resetAt = now + windowMs;
+    }
+    record.count += 1;
+    hits.set(key, record);
+    if (record.count > max) {
+      return res.status(429).json({ error: 'Too many requests. Please retry shortly.' });
+    }
+    next();
+  };
+}
+
+const authLimiter = createRateLimiter({ windowMs: 60_000, max: 30 });
+const writeLimiter = createRateLimiter({ windowMs: 60_000, max: 120 });
+app.use('/api/auth', authLimiter);
+app.use('/api/bookings', writeLimiter);
+app.use('/api/messages', writeLimiter);
+app.use('/api/trip-boards', writeLimiter);
 
 // ============================================================================
 // Helper: Format Prisma Property + Relations for Frontend Compatibility
@@ -186,23 +227,31 @@ async function formatUserWithTrips(user) {
 // ============================================================================
 // Authentication & Role-Based Authorization Middleware (Section 4.4)
 // ============================================================================
+const ALLOW_DEMO_FALLBACK = process.env.ALLOW_DEMO_AUTH_FALLBACK !== 'false';
+
 async function authenticateToken(req, res, next) {
   const authHeader = req.headers['authorization'];
   const token = authHeader && authHeader.split(' ')[1];
 
   if (!token) {
-    const defaultUser = await prisma.user.findFirst({ where: { email: 'alex.rivera@example.com' } });
+    if (!ALLOW_DEMO_FALLBACK) {
+      return res.status(401).json({ error: 'Authentication token required.' });
+    }
+    const defaultUser = await prisma.user.findFirst({ where: { email: 'alex.rivera@example.com' } }).catch(() => null);
     req.user = defaultUser || { id: 'user-101', role: 'GUEST', name: 'Alex Rivera' };
     return next();
   }
 
   try {
     const decoded = jwt.verify(token, JWT_SECRET);
-    const found = await prisma.user.findUnique({ where: { id: decoded.id } });
+    const found = await prisma.user.findUnique({ where: { id: decoded.id } }).catch(() => null);
     req.user = found || decoded;
     next();
   } catch {
-    const defaultUser = await prisma.user.findFirst({ where: { email: 'alex.rivera@example.com' } });
+    if (!ALLOW_DEMO_FALLBACK) {
+      return res.status(401).json({ error: 'Invalid or expired authentication token.' });
+    }
+    const defaultUser = await prisma.user.findFirst({ where: { email: 'alex.rivera@example.com' } }).catch(() => null);
     req.user = defaultUser || { id: 'user-101', role: 'GUEST', name: 'Alex Rivera' };
     next();
   }
@@ -749,6 +798,9 @@ app.put('/api/properties/:id', authenticateToken, requireRole('HOST', 'ADMIN'), 
       images,
     } = req.body;
 
+    const existingProp = await prisma.property.findUnique({ where: { id: req.params.id } });
+    const oldPrice = existingProp?.price;
+
     const updated = await prisma.property.update({
       where: { id: req.params.id },
       data: {
@@ -773,6 +825,35 @@ app.put('/api/properties/:id', authenticateToken, requireRole('HOST', 'ADMIN'), 
       },
       include: { host: true, bookings: { include: { guest: true } }, reviews: { include: { guest: true } } },
     });
+
+    // Trigger Price-Drop Alerts if host lowered the nightly rate
+    if (price !== undefined && oldPrice !== undefined && Number(price) < oldPrice) {
+      try {
+        const alerts = await prisma.priceAlert.findMany({
+          where: { propertyId: updated.id, active: true },
+        });
+        const dropAmount = Math.round(oldPrice - Number(price));
+        for (const alert of alerts) {
+          if (alert.targetPrice && Number(price) > alert.targetPrice) continue;
+          const notif = await prisma.notification.create({
+            data: {
+              userId: alert.userId,
+              type: 'PRICE_DROP',
+              title: `Price Drop: ${updated.title.slice(0, 34)}`,
+              message: `Rate dropped by $${dropAmount}/night (from $${oldPrice} to $${updated.price}).`,
+              link: `/rooms/${updated.id}`,
+            },
+          });
+          await prisma.priceAlert.update({
+            where: { id: alert.id },
+            data: { lastPrice: updated.price },
+          });
+          io.emit('price_drop_alert', notif);
+        }
+      } catch (alertErr) {
+        console.warn('Price-drop alert dispatch warning:', alertErr.message);
+      }
+    }
 
     res.json(formatPropertyFromDb(updated));
   } catch (err) {
@@ -823,10 +904,9 @@ app.post('/api/bookings/check-availability', async (req, res) => {
 
 app.post('/api/bookings', authenticateToken, async (req, res) => {
   try {
-    const { propertyId, checkIn, checkOut, guests = 2 } = req.body;
+    const { propertyId, checkIn, checkOut, guests = 2, mode = 'serializable' } = req.body;
 
-    // Use a Prisma database transaction to prevent race-condition double bookings (Section 4.1.4 & 4.4)
-    const createdBooking = await prisma.$transaction(async (tx) => {
+    const runBookingLogic = async (tx) => {
       const property = await tx.property.findUnique({
         where: { id: propertyId },
         include: { host: true },
@@ -863,7 +943,7 @@ app.post('/api/bookings', authenticateToken, async (req, res) => {
 
       const saved = await tx.booking.create({
         data: {
-          id: `trip-${Date.now()}`,
+          id: `trip-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
           confirmationCode,
           propertyId: property.id,
           guestId: req.user.id,
@@ -880,13 +960,25 @@ app.post('/api/bookings', authenticateToken, async (req, res) => {
       });
 
       return saved;
-    });
+    };
+
+    // mode='naive' exists for controlled concurrency benchmarking against SERIALIZABLE + GiST
+    const createdBooking =
+      mode === 'naive'
+        ? await runBookingLogic(prisma)
+        : await prisma.$transaction(runBookingLogic, { isolationLevel: 'Serializable' });
 
     res.status(201).json(formatBookingFromDb(createdBooking));
   } catch (err) {
-    if (err.statusCode === 409) {
+    // Map PostgreSQL serialization failure (P2034 / 40001) & GiST exclusion violation (23P01) to 409 Conflict
+    if (
+      err.statusCode === 409 ||
+      err.code === 'P2034' ||
+      String(err.message || '').includes('23P01') ||
+      String(err.message || '').includes('booking_no_overlap_active')
+    ) {
       return res.status(409).json({
-        error: err.message,
+        error: err.statusCode === 409 ? err.message : 'Dates were just booked by another guest (conflict prevented atomically).',
         conflictingBookings: err.conflictingBookings || [],
       });
     }
@@ -923,7 +1015,47 @@ app.patch('/api/bookings/:id/cancel', authenticateToken, async (req, res) => {
       data: { status: 'CANCELLED' },
       include: { property: { include: { host: true } }, guest: true },
     });
-    res.json(formatBookingFromDb(updated));
+
+    // Smart Cancellation Waitlist: offer FIFO 2-hour priority hold to earliest waiting guest
+    let waitlistOffer = null;
+    try {
+      const freedStart = updated.checkIn.toISOString().split('T')[0];
+      const freedEnd = updated.checkOut.toISOString().split('T')[0];
+      const waitingEntries = await prisma.waitlistEntry.findMany({
+        where: { propertyId: updated.propertyId, status: 'WAITING' },
+        orderBy: { createdAt: 'asc' },
+      });
+
+      for (const entry of waitingEntries) {
+        const wStart = entry.checkIn.toISOString().split('T')[0];
+        const wEnd = entry.checkOut.toISOString().split('T')[0];
+        const overlapsFreed = checkDateRangeOverlap(wStart, wEnd, [
+          { checkIn: freedStart, checkOut: freedEnd, status: 'Confirmed' },
+        ]).hasConflict;
+        if (!overlapsFreed) continue;
+
+        const holdExpiresAt = new Date(Date.now() + 2 * 60 * 60 * 1000);
+        waitlistOffer = await prisma.waitlistEntry.update({
+          where: { id: entry.id },
+          data: { status: 'HOLD_OFFERED', holdExpiresAt },
+        });
+        const notif = await prisma.notification.create({
+          data: {
+            userId: entry.userId,
+            type: 'WAITLIST_HOLD',
+            title: `2-Hr Priority Hold: ${updated.property?.title?.slice(0, 30) || 'Property'}`,
+            message: `Dates ${wStart} to ${wEnd} just opened! Complete your booking within 2 hours.`,
+            link: `/rooms/${updated.propertyId}`,
+          },
+        });
+        io.emit('waitlist_hold_offered', { notification: notif, waitlistEntry: waitlistOffer });
+        break;
+      }
+    } catch (wlErr) {
+      console.warn('Waitlist hold trigger warning:', wlErr.message);
+    }
+
+    res.json({ ...formatBookingFromDb(updated), waitlistOffer });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1351,9 +1483,333 @@ app.post('/api/messages', authenticateToken, async (req, res) => {
   }
 });
 
+// ============================================================================
+// Split-Stay Itinerary Builder API
+// ============================================================================
+app.post('/api/properties/split-stay', async (req, res) => {
+  try {
+    const { checkIn, checkOut, guests = 2, maxTransferKm = 2500, minLegNights = 1 } = req.body;
+    const dbProps = await prisma.property.findMany({
+      include: { host: true, bookings: { include: { guest: true } }, reviews: { include: { guest: true } } },
+    });
+    const formatted = dbProps.map(formatPropertyFromDb);
+    const itineraries = findSplitStayItineraries(formatted, {
+      checkIn,
+      checkOut,
+      requestedGuests: Number(guests),
+      maxTransferKm: Number(maxTransferKm),
+      minLegNights: Number(minLegNights),
+    });
+    res.json({ count: itineraries.length, itineraries });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ============================================================================
+// Dynamic & Smart Pricing Engine APIs (Host-Side)
+// ============================================================================
+app.get('/api/properties/:id/pricing-recommendation', async (req, res) => {
+  try {
+    const allDb = await prisma.property.findMany({
+      include: { host: true, bookings: { include: { guest: true } }, reviews: { include: { guest: true } }, pricingRule: true },
+    });
+    const target = allDb.find((p) => p.id === req.params.id);
+    if (!target) return res.status(404).json({ error: 'Property not found' });
+
+    const formattedAll = allDb.map(formatPropertyFromDb);
+    const formattedTarget = formattedAll.find((p) => p.id === req.params.id);
+    const leadTimeDays = Number(req.query.leadTimeDays || 14);
+    const isHoliday = req.query.isHoliday === 'true';
+    const targetDate = req.query.date ? new Date(`${req.query.date}T00:00:00.000Z`) : new Date();
+
+    const recommendation = calculateSmartPrice(formattedTarget, formattedAll, {
+      targetDate,
+      leadTimeDays,
+      isHoliday,
+      rule: target.pricingRule || {},
+    });
+    const revenueCurve = generateRevenueCurve(formattedTarget, recommendation.competitorAvg, 9);
+    res.json({ recommendation, revenueCurve, rule: target.pricingRule });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.put('/api/properties/:id/pricing-rule', authenticateToken, requireRole('HOST', 'ADMIN'), async (req, res) => {
+  try {
+    const { basePrice, minPrice, maxPrice, weekendMultiplier, seasonalMultiplier, leadTimeSensitivity, autoApply } = req.body;
+    const rule = await prisma.pricingRule.upsert({
+      where: { propertyId: req.params.id },
+      update: {
+        basePrice: Number(basePrice),
+        minPrice: Number(minPrice),
+        maxPrice: Number(maxPrice),
+        weekendMultiplier: Number(weekendMultiplier ?? 1.18),
+        seasonalMultiplier: Number(seasonalMultiplier ?? 1.0),
+        leadTimeSensitivity: Number(leadTimeSensitivity ?? 0.15),
+        autoApply: Boolean(autoApply),
+      },
+      create: {
+        propertyId: req.params.id,
+        basePrice: Number(basePrice),
+        minPrice: Number(minPrice),
+        maxPrice: Number(maxPrice),
+        weekendMultiplier: Number(weekendMultiplier ?? 1.18),
+        seasonalMultiplier: Number(seasonalMultiplier ?? 1.0),
+        leadTimeSensitivity: Number(leadTimeSensitivity ?? 0.15),
+        autoApply: Boolean(autoApply),
+      },
+    });
+    res.json(rule);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ============================================================================
+// Collaborative Group Trip Boards, Live Voting & Consensus APIs
+// ============================================================================
+const tripBoardInclude = {
+  owner: true,
+  members: { include: { user: true } },
+  items: {
+    include: {
+      property: { include: { host: true, bookings: { include: { guest: true } }, reviews: { include: { guest: true } } } },
+      votes: { include: { user: true } },
+      comments: { include: { user: true }, orderBy: { createdAt: 'desc' } },
+    },
+  },
+};
+
+app.get('/api/trip-boards', authenticateToken, async (req, res) => {
+  try {
+    const boards = await prisma.tripBoard.findMany({
+      where: {
+        OR: [{ ownerId: req.user.id }, { members: { some: { userId: req.user.id } } }],
+      },
+      include: tripBoardInclude,
+      orderBy: { updatedAt: 'desc' },
+    });
+    res.json(boards);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/trip-boards', authenticateToken, async (req, res) => {
+  try {
+    const { title = 'Group Getaway', destination = 'Malibu', checkIn = '', checkOut = '', aggregationMode = 'nash', propertyIds = [] } = req.body;
+    const inviteCode = `TRIP-${Math.random().toString(36).substring(2, 7).toUpperCase()}`;
+    const board = await prisma.tripBoard.create({
+      data: {
+        title,
+        destination,
+        checkIn,
+        checkOut,
+        inviteCode,
+        aggregationMode,
+        ownerId: req.user.id,
+        members: {
+          create: {
+            userId: req.user.id,
+            displayName: req.user.name || 'Trip Organizer',
+            budget: 500,
+            weights: DEFAULT_COMPARISON_WEIGHTS,
+            nights: 4,
+          },
+        },
+        items: {
+          create: propertyIds.map((pid) => ({ propertyId: pid })),
+        },
+      },
+      include: tripBoardInclude,
+    });
+    res.status(201).json(board);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/trip-boards/join', authenticateToken, async (req, res) => {
+  try {
+    const { inviteCode, displayName, budget = 450, weights = DEFAULT_COMPARISON_WEIGHTS, nights = 4 } = req.body;
+    const board = await prisma.tripBoard.findUnique({ where: { inviteCode: String(inviteCode).trim().toUpperCase() } });
+    if (!board) return res.status(404).json({ error: 'Trip board invite code not found.' });
+
+    await prisma.tripBoardMember.upsert({
+      where: { boardId_userId: { boardId: board.id, userId: req.user.id } },
+      update: { displayName: displayName || req.user.name, budget: Number(budget), weights, nights: Number(nights) },
+      create: { boardId: board.id, userId: req.user.id, displayName: displayName || req.user.name, budget: Number(budget), weights, nights: Number(nights) },
+    });
+
+    const fullBoard = await prisma.tripBoard.findUnique({ where: { id: board.id }, include: tripBoardInclude });
+    io.to(`trip_${board.id}`).emit('trip_board_updated', fullBoard);
+    res.json(fullBoard);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/trip-boards/:id/items', authenticateToken, async (req, res) => {
+  try {
+    const { propertyId } = req.body;
+    await prisma.tripBoardItem.upsert({
+      where: { boardId_propertyId: { boardId: req.params.id, propertyId } },
+      update: {},
+      create: { boardId: req.params.id, propertyId },
+    });
+    const fullBoard = await prisma.tripBoard.findUnique({ where: { id: req.params.id }, include: tripBoardInclude });
+    io.to(`trip_${req.params.id}`).emit('trip_board_updated', fullBoard);
+    res.json(fullBoard);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/trip-boards/:id/vote', authenticateToken, async (req, res) => {
+  try {
+    const { itemId, value } = req.body; // +1 or -1
+    await prisma.tripVote.upsert({
+      where: { itemId_userId: { itemId, userId: req.user.id } },
+      update: { value: Number(value) >= 0 ? 1 : -1 },
+      create: { itemId, userId: req.user.id, value: Number(value) >= 0 ? 1 : -1 },
+    });
+    const fullBoard = await prisma.tripBoard.findUnique({ where: { id: req.params.id }, include: tripBoardInclude });
+    io.to(`trip_${req.params.id}`).emit('trip_board_updated', fullBoard);
+    res.json(fullBoard);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/trip-boards/:id/comments', authenticateToken, async (req, res) => {
+  try {
+    const { itemId, content, pinned = false } = req.body;
+    if (!content?.trim()) return res.status(400).json({ error: 'Comment content required.' });
+    await prisma.tripComment.create({
+      data: { itemId, userId: req.user.id, content: content.trim(), pinned: Boolean(pinned) },
+    });
+    const fullBoard = await prisma.tripBoard.findUnique({ where: { id: req.params.id }, include: tripBoardInclude });
+    io.to(`trip_${req.params.id}`).emit('trip_board_updated', fullBoard);
+    res.json(fullBoard);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ============================================================================
+// Price-Drop Alerts, Smart Waitlist & Notifications APIs
+// ============================================================================
+app.get('/api/alerts/price', authenticateToken, async (req, res) => {
+  try {
+    const alerts = await prisma.priceAlert.findMany({
+      where: { userId: req.user.id, active: true },
+      include: { property: true },
+    });
+    res.json(alerts);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/alerts/price', authenticateToken, async (req, res) => {
+  try {
+    const { propertyId, targetPrice } = req.body;
+    const prop = await prisma.property.findUnique({ where: { id: propertyId } });
+    if (!prop) return res.status(404).json({ error: 'Property not found' });
+
+    const alert = await prisma.priceAlert.upsert({
+      where: { userId_propertyId: { userId: req.user.id, propertyId } },
+      update: { active: true, targetPrice: targetPrice ? Number(targetPrice) : null, lastPrice: prop.price },
+      create: { userId: req.user.id, propertyId, targetPrice: targetPrice ? Number(targetPrice) : null, lastPrice: prop.price },
+    });
+    res.status(201).json(alert);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/alerts/price/:propertyId', authenticateToken, async (req, res) => {
+  try {
+    await prisma.priceAlert.deleteMany({
+      where: { userId: req.user.id, propertyId: req.params.propertyId },
+    });
+    res.json({ removed: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/waitlist', authenticateToken, async (req, res) => {
+  try {
+    // Expire stale 2-hour holds lazily
+    await prisma.waitlistEntry.updateMany({
+      where: { status: 'HOLD_OFFERED', holdExpiresAt: { lt: new Date() } },
+      data: { status: 'EXPIRED' },
+    });
+    const entries = await prisma.waitlistEntry.findMany({
+      where: { userId: req.user.id },
+      include: { property: true },
+      orderBy: { createdAt: 'desc' },
+    });
+    res.json(entries);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/waitlist', authenticateToken, async (req, res) => {
+  try {
+    const { propertyId, checkIn, checkOut, guests = 2 } = req.body;
+    const entry = await prisma.waitlistEntry.create({
+      data: {
+        userId: req.user.id,
+        propertyId,
+        checkIn: new Date(`${checkIn}T00:00:00.000Z`),
+        checkOut: new Date(`${checkOut}T00:00:00.000Z`),
+        guests: Number(guests),
+        status: 'WAITING',
+      },
+      include: { property: true },
+    });
+    res.status(201).json(entry);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/notifications', authenticateToken, async (req, res) => {
+  try {
+    const notifications = await prisma.notification.findMany({
+      where: { userId: req.user.id },
+      orderBy: { createdAt: 'desc' },
+      take: 25,
+    });
+    res.json(notifications);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.patch('/api/notifications/:id/read', authenticateToken, async (req, res) => {
+  try {
+    const updated = await prisma.notification.update({
+      where: { id: req.params.id },
+      data: { read: true },
+    });
+    res.json(updated);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 io.on('connection', (socket) => {
   socket.on('join_conversation', (conversationId) => {
     socket.join(conversationId);
+  });
+  socket.on('join_trip_board', (boardId) => {
+    socket.join(`trip_${boardId}`);
   });
 });
 

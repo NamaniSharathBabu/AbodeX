@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useState, useEffect, useMemo, useCallback } from 'react';
 import axios from 'axios';
+import { properties as fallbackProperties } from '../data/properties';
 import {
   checkDateRangeOverlap,
   validateBookingDates,
@@ -90,16 +91,19 @@ export const SearchProvider = ({ children }) => {
     }
   }, []);
 
-  // Always fetch properties from PostgreSQL database via Backend API (Single Source of Truth)
+  // Fetch properties from PostgreSQL via Backend API, falling back to local dummy data if DB is offline
   const refreshProperties = useCallback(async () => {
     try {
       setLoadingProperties(true);
       const res = await axios.get(`${API_BASE}/api/properties`);
-      if (res.data?.properties && Array.isArray(res.data.properties)) {
+      if (res.data?.properties && Array.isArray(res.data.properties) && res.data.properties.length > 0) {
         setAllProperties(res.data.properties);
+      } else {
+        setAllProperties(fallbackProperties);
       }
     } catch (e) {
-      console.error('Failed to fetch properties from PostgreSQL:', e);
+      console.warn('PostgreSQL unavailable, loading local seeded dummy properties:', e.message);
+      setAllProperties((prev) => (prev.length > 0 ? prev : fallbackProperties));
     } finally {
       setLoadingProperties(false);
     }

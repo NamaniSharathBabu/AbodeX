@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
 import axios from 'axios';
 import { Lock, KeyRound, X, ShieldCheck } from 'lucide-react';
+import { mockUser } from '../data/mockUser';
 
 const API_BASE = 'http://localhost:5000';
 const SESSION_UNLOCK_KEY = 'abodeX_host_unlocked_until';
@@ -26,7 +27,7 @@ export const AuthProvider = ({ children }) => {
     return Date.now() < expiry;
   }, []);
 
-  // Always fetch User & Bookings from PostgreSQL (Single Source of Truth)
+  // Fetch User & Bookings from PostgreSQL, falling back to local mockUser if DB is offline
   const refreshUser = useCallback(
     async (authToken = token) => {
       try {
@@ -37,7 +38,8 @@ export const AuthProvider = ({ children }) => {
           setUser(res.data.user);
         }
       } catch (e) {
-        console.error('Failed to load user from PostgreSQL:', e);
+        console.warn('PostgreSQL unavailable, using local mock user:', e.message);
+        setUser((prev) => prev || { ...mockUser, role: 'GUEST' });
       } finally {
         setLoadingAuth(false);
       }

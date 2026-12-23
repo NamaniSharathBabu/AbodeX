@@ -24,6 +24,7 @@ import { useAuth } from '../context/AuthContext';
 import { useSearch } from '../context/SearchContext';
 import { useToast } from '../context/ToastContext';
 import { geocodeDestination } from '../utils/stayfinderAlgorithms';
+import { SmartPricingPanel } from '../components/host/SmartPricingPanel';
 
 const API_BASE = 'http://localhost:5000';
 
@@ -357,7 +358,7 @@ export const HostDashboardPage = () => {
         </div>
 
         {/* Navigation Tabs */}
-        <div className="bg-white rounded-2xl p-1.5 border border-borderLight flex items-center gap-2 max-w-xl">
+        <div className="bg-white rounded-2xl p-1.5 border border-borderLight flex flex-wrap items-center gap-2 max-w-2xl">
           <button
             type="button"
             onClick={() => setActiveTab('listings')}
@@ -382,6 +383,17 @@ export const HostDashboardPage = () => {
           </button>
           <button
             type="button"
+            onClick={() => setActiveTab('pricing')}
+            className={`flex-1 py-2.5 px-4 rounded-xl text-xs sm:text-sm font-bold transition cursor-pointer ${
+              activeTab === 'pricing'
+                ? 'bg-emerald-600 text-white'
+                : 'text-secondary hover:text-dark'
+            }`}
+          >
+            Smart Pricing
+          </button>
+          <button
+            type="button"
             onClick={() => requireHostModeAction(() => setActiveTab('create'))}
             className={`flex-1 py-2.5 px-4 rounded-xl text-xs sm:text-sm font-bold transition cursor-pointer ${
               activeTab === 'create'
@@ -392,6 +404,16 @@ export const HostDashboardPage = () => {
             + Create Listing
           </button>
         </div>
+
+        {/* TAB: Smart Pricing Engine */}
+        {activeTab === 'pricing' && (
+          <SmartPricingPanel
+            properties={allProperties}
+            token={token}
+            onApplyPrice={refreshProperties}
+            showToast={showToast}
+          />
+        )}
 
         {/* TAB 1: Manage Listings */}
         {activeTab === 'listings' && (
